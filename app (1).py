@@ -539,48 +539,78 @@ def run_backtest(hist, cfg, start_cap, stress, max_lev):
                            "open_fee": units * fill * cfg["open_fee_pct"] / 100.0, "days": 0}
     return pd.DataFrame(trades), eq, mdd, worst
 
-# --- HEADER ---
+# ==========================================================================
+# ONE-PAGE LAYOUT (no tabs). Backend math above is unchanged.
+# ==========================================================================
 c_head, c_ref = st.columns([5, 1])
 with c_head:
-    st.title("Kraken Institutional Order-Flow Radar & Dual-Window Engine")
-    st.caption("1H Sniper + 4H Swing + 1D Macro Trend | Volume Profile (POC/VAH/VAL) | 6-Bar Delta | $10,000 Account")
+    st.title("Kraken Trade Radar")
+    st.caption("One page. Green = enter now. Yellow = watch closely. Everything else is tucked away.")
 with c_ref:
     if st.button("Refresh Live Feed"):
         st.cache_data.clear()
         st.rerun()
 
-# --- SIDEBAR ---
-st.sidebar.header("1. Account & Risk Settings")
-account_equity = st.sidebar.number_input("Total Balance ($)", min_value=500.0, value=10000.0, step=500.0)
-max_daily_loss_pct = st.sidebar.slider("Max Daily Loss Limit (%)", 1.0, 5.0, 3.0, 0.5)
-max_leverage_setting = st.sidebar.slider("Global Max Leverage Cap (x)", 1.0, 10.0, 10.0, 0.5)
-min_margin_buffer_pct = st.sidebar.slider("Untouched Safety Cushion (%)", 25, 60, 35, 5)
-max_daily_loss_dollars = account_equity * (max_daily_loss_pct / 100.0)
+if st.session_state.get("flash"):
+    st.success(st.session_state.pop("flash"))
 
-st.sidebar.divider()
-st.sidebar.header("2. Phone Push Alerts (ntfy.sh)")
-try:
-    default_ntfy = st.secrets.get("NTFY_TOPIC", "")
-except Exception:
-    default_ntfy = ""
-ntfy_topic = st.sidebar.text_input("Secret ntfy Topic Name", value=default_ntfy, placeholder="e.g. wf_kraken_9921")
-if st.sidebar.button("Test Phone Alert"):
-    if send_ntfy_alert(ntfy_topic, "Kraken Radar Connected", "Push alerts active for Green/Yellow/Red signals!"):
-        st.sidebar.success("Sent! Check your phone.")
-    else:
-        st.sidebar.error("Enter a topic name above first.")
+# Page sections, in the order they appear on screen. They are filled in a different order below
+# because the settings (balance, risk limits) must be read before anything is calculated.
+watcher_box = st.container()
+cards_box = st.container()
+coins_box = st.container()
+blocked_box = st.container()
+settings_box = st.container()
 
-st.sidebar.divider()
-st.sidebar.header("3. Trade Log Backup (CSV)")
 df_trades = load_trades()
-st.sidebar.download_button("Download Trade Log", data=df_trades.to_csv(index=False).encode("utf-8"), file_name="kraken_mtf_trades.csv", mime="text/csv")
-up_file = st.sidebar.file_uploader("Restore Trade Log", type=["csv"])
-if up_file is not None and st.session_state.get("restored_file_id") != (up_file.name, up_file.size):
-    save_trade(pd.read_csv(up_file))
-    st.session_state.restored_file_id = (up_file.name, up_file.size)
-    st.sidebar.success("Restored!")
-    st.rerun()
 
+# ---------------- SETTINGS (rendered at the bottom of the page) ----------------
+with settings_box:
+    st.divider()
+    with st.expander("Settings, Phone Alerts & Trade Log Backup"):
+        st.markdown("#### Account & risk")
+        s1, s2 = st.columns(2)
+        with s1:
+            account_equity = st.number_input("Total Balance ($)", min_value=500.0, value=10000.0, step=500.0)
+            max_daily_loss_pct = st.slider("Max Daily Loss Limit (%)", 1.0, 5.0, 3.0, 0.5)
+        with s2:
+            max_leverage_setting = st.slider("Global Max Leverage Cap (x)", 1.0, 10.0, 10.0, 0.5)
+            min_margin_buffer_pct = st.slider("Untouched Safety Cushion (%)", 25, 60, 35, 5)
+        max_daily_loss_dollars = account_equity * (max_daily_loss_pct / 100.0)
+
+        st.markdown("#### Phone alerts (ntfy.sh)")
+        try:
+            default_ntfy = st.secrets.get("NTFY_TOPIC", "")
+        except Exception:
+            default_ntfy = ""
+        ntfy_topic = st.text_input("Secret ntfy topic name", value=default_ntfy, placeholder="e.g. wf_kraken_9921")
+        if st.button("Send Test Alert"):
+            if send_ntfy_alert(ntfy_topic, "Kraken Radar Connected", "Push alerts are active!"):
+                st.success("Sent! Check your phone.")
+            else:
+                st.error("Enter a topic name above first.")
+
+        st.markdown("#### Trade log backup")
+        st.caption("Streamlit Cloud forgets saved files when the app restarts. Download a backup after trading and restore it here if needed.")
+        b1, b2 = st.columns(2)
+        with b1:
+            st.download_button("Download Trade Log", data=df_trades.to_csv(index=False).encode("utf-8"),
+                               file_name="kraken_mtf_trades.csv", mime="text/csv")
+        with b2:
+            up_file = st.file_uploader("Restore Trade Log", type=["csv"])
+        if up_file is not None and st.session_state.get("restored_file_id") != (up_file.name, up_file.size):
+            save_trade(pd.read_csv(up_file))
+            st.session_state.restored_file_id = (up_file.name, up_file.size)
+            st.success("Restored!")
+            st.rerun()
+
+        _closed = df_trades[df_trades["Status"] == "CLOSED"]
+        if not _closed.empty:
+            st.markdown("#### Closed trades")
+            st.metric("Total Profit / Loss (after fees)", f"${_closed['Net_PnL'].sum():,.2f}")
+            st.dataframe(_closed, width="stretch", hide_index=True)
+
+# ---------------- LIVE DATA, CLOCK, DAILY RISK BUDGET ----------------
 market_data = scan_multi_timeframe()
 btc_bias = market_data.get("BTC", {}).get("1d", {}).get("bias", "Sideways / Choppy")
 dxy_bias = market_data.get("__DXY__", "Sideways / Choppy")
@@ -602,118 +632,6 @@ realized_loss_today = abs(min(0.0, closed_today["Net_PnL"].sum())) if not closed
 open_risk_total = open_trades["Risk_Dollars"].sum() if not open_trades.empty else 0.0
 rem_risk = max(0.0, max_daily_loss_dollars - realized_loss_today - open_risk_total)
 
-# ==========================================
-# TOP WATCHER: COLOR-CODED GREEN / YELLOW / RED ALERTS
-# ==========================================
-if not open_trades.empty:
-    st.subheader("LIVE OPEN POSITION WATCHER (GREEN / YELLOW / RED SIGNALS)")
-    if "sent_alerts" not in st.session_state:
-        st.session_state.sent_alerts = set()
-
-    updated_tracking = False
-    for idx, row in open_trades.iterrows():
-        asset_name = row["Asset"]
-        live = market_data.get(asset_name, {})
-        if live.get("status") != "LIVE":
-            continue
-
-        curr_px = live["1h"]["price"]
-        entry_px = float(row["Entry_Price"])
-        inv_px = float(row["Mental_Invalidation"])
-        horizon_str = str(row["Horizon"])
-
-        hi_seen = max(float(row.get("Highest_Since_Entry", entry_px)), curr_px)
-        lo_seen = min(float(row.get("Lowest_Since_Entry", entry_px)), curr_px)
-        if hi_seen != float(row.get("Highest_Since_Entry", entry_px)) or lo_seen != float(row.get("Lowest_Since_Entry", entry_px)):
-            df_trades.at[idx, "Highest_Since_Entry"] = hi_seen
-            df_trades.at[idx, "Lowest_Since_Entry"] = lo_seen
-            updated_tracking = True
-
-        if "LONG-TERM" in horizon_str:
-            d1_atr = live["1d"]["atr_14"]
-            if row["Direction"] == "LONG" and curr_px > entry_px + d1_atr:
-                inv_px = max(inv_px, hi_seen - 2.5 * d1_atr)
-            elif row["Direction"] == "SHORT" and curr_px < entry_px - d1_atr:
-                inv_px = min(inv_px, lo_seen + 2.5 * d1_atr)
-
-        risk_dist = max(1e-9, abs(entry_px - float(row["Mental_Invalidation"])))
-        opened_dt = pd.to_datetime(row["Open_Time"], utc=True)
-        hours_held = max(0.0, (now_utc - opened_dt).total_seconds() / 3600.0)
-        accrued_fees = float(row["Open_Fee"]) + (int(hours_held // 4) * float(row["Rollover_4H_Dollar"]))
-
-        if row["Direction"] == "LONG":
-            pnl = (curr_px - entry_px) * float(row["Units"]) - accrued_fees
-            r_mult = (curr_px - entry_px) / risk_dist
-            invalidated = curr_px <= inv_px
-            hit_pool = curr_px >= float(row["Target_Zone"])
-        else:
-            pnl = (entry_px - curr_px) * float(row["Units"]) - accrued_fees
-            r_mult = (entry_px - curr_px) / risk_dist
-            invalidated = curr_px >= inv_px
-            hit_pool = curr_px <= float(row["Target_Zone"])
-
-        if "A1+" in horizon_str:
-            flipped = (row["Direction"] == "LONG" and live["1h"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["1h"]["bias"] == "Going Up (Bullish)")
-            time_expired = hours_held >= 8.0
-        elif "SHORT-TERM" in horizon_str:
-            flipped = (row["Direction"] == "LONG" and live["4h"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["4h"]["bias"] == "Going Up (Bullish)")
-            time_expired = False
-        else:
-            flipped = (row["Direction"] == "LONG" and live["1d"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["1d"]["bias"] == "Going Up (Bullish)")
-            time_expired = False
-
-        delta_flip = (row["Direction"] == "LONG" and live["4h"]["cum_delta_ratio"] < -1.5) or (row["Direction"] == "SHORT" and live["4h"]["cum_delta_ratio"] > 1.5)
-        orb = live["orb"]
-        orb_failed = (row["Direction"] == "LONG" and curr_px < orb["orb_low"]) or (row["Direction"] == "SHORT" and curr_px > orb["orb_high"])
-        near_inv = abs(curr_px - inv_px) <= (0.35 * live["4h"]["atr_14"])
-
-        sess_note = ""
-        if in_killzone:
-            if r_mult >= 1.0:
-                sess_note = " | NEW SESSION: Take 50% partial profit or move exit to breakeven before killzone sweep."
-            elif r_mult >= 0:
-                sess_note = " | NEW SESSION: Keep full ATR exit untouched so opening volatility doesn't wick you out."
-            else:
-                sess_note = " | NEW SESSION (Underwater): Exit manually if price fails to reclaim 20 EMA this bar."
-
-        if invalidated or flipped or time_expired:
-            msg = f"🔴 FLASH RED — EXIT NOW ({asset_name} {row['Direction']}): Price ${curr_px:,.4f} | Safety Exit ${inv_px:,.4f} | Net P&L: ${pnl:,.2f}"
-            st.error(msg)
-            if f"red_{idx}" not in st.session_state.sent_alerts and send_ntfy_alert(ntfy_topic, f"EXIT NOW: {asset_name}", msg, "urgent"):
-                st.session_state.sent_alerts.add(f"red_{idx}")
-        elif r_mult >= 1.8 or hit_pool:
-            msg = f"🟢 FLASH GREEN — TAKE PROFIT NOW ({asset_name}): Hit target/liquidity magnet (${curr_px:,.4f}) | Net P&L: ${pnl:,.2f}. Close manually before bots reverse!"
-            st.success(msg)
-            if f"tp_{idx}" not in st.session_state.sent_alerts and send_ntfy_alert(ntfy_topic, f"TAKE PROFIT: {asset_name}", msg, "high"):
-                st.session_state.sent_alerts.add(f"tp_{idx}")
-        elif ("A1+" in horizon_str or "SHORT-TERM" in horizon_str) and hours_held >= 4.0 and pnl > 0:
-            msg = f"🟢 FLASH GREEN — WILLIAMS 50% BAILOUT ({asset_name}): In net profit (+${pnl:,.2f}) on new bar open. Close 50% on Kraken now & move exit to ${entry_px:,.4f}!"
-            st.success(msg)
-            if f"bail_{idx}" not in st.session_state.sent_alerts and send_ntfy_alert(ntfy_topic, f"50% BAILOUT: {asset_name}", msg, "high"):
-                st.session_state.sent_alerts.add(f"bail_{idx}")
-        elif r_mult >= 1.0:
-            st.success(f"🟢 FLASH GREEN — PROFIT LOCK (+{r_mult:.2f}R) ({asset_name}): Current ${curr_px:,.4f} | Net P&L: ${pnl:,.2f}. Move mental exit to breakeven (${entry_px:,.4f}).{sess_note}")
-        elif near_inv or orb_failed or delta_flip or in_killzone:
-            st.warning(f"🟡 FLASH YELLOW — MONITOR CHART FOR EARLY EXIT ({asset_name}): Price ${curr_px:,.4f} | Safety Exit ${inv_px:,.4f} | Delta: {live['4h']['cum_delta_ratio']:+.2f}x.{sess_note}")
-        else:
-            st.info(f"SAFE / LET IT RUN ({asset_name} {row['Direction']}): Price ${curr_px:,.4f} ({r_mult:+.2f}R) | Safety Exit ${inv_px:,.4f} | Goal ${float(row['Target_Zone']):,.4f} | Net P&L: ${pnl:,.2f}")
-
-    if updated_tracking:
-        save_trade(df_trades)
-
-# ==========================================
-# NAVIGATION TABS
-# ==========================================
-tab_radar, tab_sniper, tab_short, tab_long, tab_close, tab_bt, tab_guide = st.tabs([
-    "1. Live Radar & Strongest Bet",
-    "2A. A1+ 1H Sniper (1–8h)",
-    "2B. Short-Term 4H (1–3d)",
-    "2C. Long-Term 1D (4–14d)",
-    "3. 50% Bailout & Close Trades",
-    "4. Stress-Test Backtester",
-    "5. Plain-English Guide"
-])
-
 evaluations = {}
 for name, cfg in ASSET_CONFIG.items():
     evaluations[name] = evaluate_asset_gatekeeper(
@@ -721,83 +639,36 @@ for name, cfg in ASSET_CONFIG.items():
         rem_risk, is_sun_asia, is_weekend, in_killzone, df_trades, now_utc
     )
 
-with tab_radar:
-    sess_name = "Sunday Night Asia/China Open (6–10 PM CT)" if is_sun_asia else ("London Killzone (1–4 AM CT)" if is_london_kz else ("New York Killzone (7:30–10 AM CT)" if is_ny_kz else ("Weekend Thin Book" if is_weekend else "Active Global Session")))
-    st.info(
-        f"**West Fargo Clock:** {now_ct.strftime('%A %I:%M %p CT')} | **Session:** {sess_name} | "
-        f"**BTC Daily Bias:** {btc_bias} | **US Dollar (DXY):** {dxy_bias} | **Daily Risk Budget Left:** ${rem_risk:,.2f} / ${max_daily_loss_dollars:,.2f}\n\n"
-        f"**Fakeout Watch Schedule (CT):** Sun Asia Open (`6:00–10:00 PM CT`), London Open (`1:00–4:00 AM CT`), NY Open (`7:30–10:00 AM CT`). Wait for bots to spike `0.35x ATR` past PDH/PDL or ORB pools and close back inside before entering."
-    )
 
-    ranked_names = sorted(ASSET_CONFIG.keys(), key=lambda k: evaluations[k]["score"], reverse=True)
-    top_name = ranked_names[0]
-    top_ev = evaluations[top_name]
-    st.subheader(f"#1 Strongest Bet Right Now: {top_name} ({top_ev['score']}/100) — {top_ev['light']} {top_ev['action']}")
+# ==========================================================================
+# HELPERS (plain-English wording + trade actions)
+# ==========================================================================
+def unit_label(cfg):
+    return cfg["symbol"].split("/")[0] if "/" in cfg["symbol"] else "units"
 
-    radar_rows = []
-    for rank_i, name in enumerate(ranked_names, 1):
-        cfg = ASSET_CONFIG[name]
-        d = market_data.get(name, {})
-        ev = evaluations[name]
-        if d.get("status") != "LIVE":
-            continue
-        h4, d1 = d["4h"], d["1d"]
-        vp = h4["vp"]
+def mode_from_horizon(horizon):
+    if "A1+" in horizon:
+        return "A1"
+    if "SHORT-TERM" in horizon:
+        return "ST"
+    if "LONG-TERM" in horizon:
+        return "LT"
+    return None
 
-        if "A1+" in ev["horizon"]:
-            r_pct, atr_m, l_cap = 0.005, 1.8, cfg["sniper_lev_cap"]
-            ref_atr = d["1h"]["atr_14"]
-        elif "LONG-TERM" in ev["horizon"]:
-            r_pct = 0.020 if d1["fresh_sweep"] else 0.015
-            atr_m, l_cap = max(2.5, cfg["base_atr_mult"] + 0.7), cfg["long_term_lev_cap"]
-            ref_atr = d1["atr_14"]
-        else:
-            r_pct, atr_m, l_cap = 0.0075, cfg["base_atr_mult"] + 0.3, cfg["short_term_lev_cap"]
-            ref_atr = h4["atr_14"]
+def hold_text(mode):
+    return {"A1": "Quick trade — usually held 1 to 8 hours",
+            "ST": "Swing trade — usually held 1 to 3 days",
+            "LT": "Trend trade — usually held 4 to 14 days"}[mode]
 
-        vol_scale = max(0.85, min(1.50, h4["vol_ratio"]))
-        risk_scale = 1.0 / max(1.0, min(2.0, h4["vol_ratio"]))
-        d_risk = min(account_equity * r_pct * risk_scale, rem_risk)
-        u_size = min(d_risk / max(1e-9, ref_atr * atr_m * vol_scale), (account_equity * l_cap * risk_scale * 0.65) / h4["price"])
-        size_str = f"{u_size:,.4f} (${u_size * h4['price']:,.0f} | ${d_risk:,.0f} risk)"
-
-        last_sw = h4["last_sweep"]["time_str"] if h4["last_sweep"] else "None in 30 bars"
-
-        radar_rows.append({
-            "Rank": f"#{rank_i} ({ev['score']})",
-            "Asset": name,
-            "Signal Light": ev["light"],
-            "Action": ev["action"],
-            "Expected Timeframe": ev["horizon"],
-            "Exact Entry Size": size_str,
-            "Sweep Status & Last Hunt": f"{ev['sweep_status']} [Last: {last_sw}]",
-            "Distance to Max Liquidity": f"High +${h4['bsl_pool']-h4['price']:,.2f} (+{h4['pct_to_bsl']:.2f}%) | Low -${h4['price']-h4['ssl_pool']:,.2f} (-{h4['pct_to_ssl']:.2f}%)",
-            "Volume Profile (VAL | POC | VAH)": f"${vp['val']:,.2f} | ${vp['poc']:,.2f} | ${vp['vah']:,.2f}",
-            "6-Bar Delta": f"{h4['cum_delta_ratio']:+.2f}x",
-            "Target Magnet": h4["magnet_desc"]
-        })
-
-    st.dataframe(pd.DataFrame(radar_rows), width="stretch", hide_index=True)
-
-def render_sizing_window(tab_mode, select_key):
-    sel_asset = st.selectbox(f"Choose Asset ({tab_mode})", list(ASSET_CONFIG.keys()), key=select_key)
-    cfg = ASSET_CONFIG[sel_asset]
-    d = market_data.get(sel_asset, {})
-    ev = evaluations[sel_asset]
-
-    if d.get("status") != "LIVE":
-        st.error("Live data unavailable.")
-        return
-
-    st.markdown(f"### {ev['light']} — {ev['action']} | Timing: `{ev['timing']}`")
-    allowed = ev["a1"] if tab_mode == "A1" else (ev["st"] if tab_mode == "ST" else ev["lt"])
-
-    d1, h4, h1, orb = d["1d"], d["4h"], d["1h"], d["orb"]
+def build_plan(name, mode, d):
+    """Same sizing math as before (risk %, ATR distance, leverage caps, liquidation shield, fees)."""
+    cfg = ASSET_CONFIG[name]
+    d1, h4, h1 = d["1d"], d["4h"], d["1h"]
     px = h1["price"]
 
-    if tab_mode == "A1":
+    if mode == "A1":
         tf, base_r, base_m, cap_l, h_label = h1, 0.005, 1.8, cfg["sniper_lev_cap"], "A1+ 1-HOUR SNIPER (1–8 Hours)"
-    elif tab_mode == "ST":
+    elif mode == "ST":
         tf, base_r, base_m, cap_l, h_label = h4, 0.0075, cfg["base_atr_mult"] + 0.3, cfg["short_term_lev_cap"], "SHORT-TERM 4H SWING (1–3 Days)"
     else:
         base_r = 0.020 if d1["fresh_sweep"] else 0.015
@@ -807,7 +678,6 @@ def render_sizing_window(tab_mode, select_key):
 
     vol_scale = max(0.85, min(1.50, tf["vol_ratio"]))
     risk_scale = 1.0 / max(1.0, min(2.0, tf["vol_ratio"]))
-
     atr_mult = base_m * vol_scale
     risk_pct = base_r * risk_scale
     lev_cap = min(max_leverage_setting, cap_l) * risk_scale
@@ -823,7 +693,8 @@ def render_sizing_window(tab_mode, select_key):
     notional = final_units * px
     eff_lev = notional / account_equity
 
-    if tab_mode in ["A1", "ST"] and eff_lev > 1.0:
+    shield_note = None
+    if mode in ["A1", "ST"] and eff_lev > 1.0:
         liq_px = px * (1.0 - 1.0 / eff_lev) if direction == "LONG" else px * (1.0 + 1.0 / eff_lev)
         macro_sweep = d1["ssl_sweep_zone"] if direction == "LONG" else d1["bsl_sweep_zone"]
         if (direction == "LONG" and liq_px >= macro_sweep) or (direction == "SHORT" and liq_px <= macro_sweep):
@@ -833,181 +704,468 @@ def render_sizing_window(tab_mode, select_key):
                 eff_lev = safe_lev
                 notional = account_equity * eff_lev
                 final_units = notional / px
-                st.warning(f"MACRO LIQUIDATION SHIELD ACTIVE: Leverage lowered to {eff_lev:.2f}x so an 11-Day macro sweep (${macro_sweep:,.4f}) cannot liquidate you.")
+                shield_note = f"Leverage was lowered to {eff_lev:.2f}x so a big 11-day price spike near ${macro_sweep:,.4f} can't liquidate you."
 
     open_fee = notional * (cfg["open_fee_pct"] / 100.0)
     rollover_4h = notional * (cfg["rollover_4h_pct"] / 100.0)
-    pullback_zone = f"${tf['last_sweep']['midpoint']:,.4f} (50% Sweep Candle)" if tf["fresh_sweep"] else f"${tf['ema20'] - 0.25*tf['atr_14']:,.4f} – ${tf['ema20'] + 0.25*tf['atr_14']:,.4f} (20 EMA Value Zone)"
+    pullback_zone = (f"${tf['last_sweep']['midpoint']:,.4f} (middle of the sweep candle)" if tf["fresh_sweep"]
+                     else f"${tf['ema20'] - 0.25 * tf['atr_14']:,.4f} – ${tf['ema20'] + 0.25 * tf['atr_14']:,.4f} (around its average price)")
+    return {"cfg": cfg, "tf": tf, "px": px, "direction": direction, "h_label": h_label, "mode": mode,
+            "dollar_risk": dollar_risk, "mental_inv": mental_inv, "target_px": target_px, "units": final_units,
+            "notional": notional, "eff_lev": eff_lev, "open_fee": open_fee, "rollover_4h": rollover_4h,
+            "pullback_zone": pullback_zone, "shield_note": shield_note}
 
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Direction", direction)
-    m2.metric("Exact Entry Size", f"{final_units:,.4f} {sel_asset}")
-    m3.metric("Notional & Leverage", f"${notional:,.0f} ({eff_lev:.2f}x)")
-    m4.metric("Safety Exit Line", f"${mental_inv:,.4f}")
-    m5.metric("Profit Goal (2R)", f"${target_px:,.4f}")
-
-    st.markdown(f"""
-    * **Expected Liquidity Range & Pullback Entry Zone:** `{ev['horizon']}` | Optimal Pullback Entry: **{pullback_zone}** | Max Risk: **${dollar_risk:,.2f}**
-    * **Fakeout Trap Zones:** Upper Pool **${tf['bsl_pool']:,.4f}** (+{tf['pct_to_bsl']:.2f}%, bot sweep **${tf['bsl_sweep_zone']:,.4f}**) | Lower Pool **${tf['ssl_pool']:,.4f}** (-{tf['pct_to_ssl']:.2f}%, bot sweep **${tf['ssl_sweep_zone']:,.4f}**)
-    * **Multi-Tier Levels:** PDH **${d['pdh']:,.4f}** | PDL **${d['pdl']:,.4f}** | Weekly Range **${h4['wk_low']:,.4f} – ${h4['wk_high']:,.4f}** | Psychological Round **${tf['nearest_round']:,.2f}**
-    * **Volume Profile & Order Flow:** VAL **${tf['vp']['val']:,.4f}** | **POC ${tf['vp']['poc']:,.4f}** | VAH **${tf['vp']['vah']:,.4f}** | 6-Bar Delta: **{tf['cum_delta_ratio']:+.2f}x**
-    * **Book Triggers:** Williams Breakout Long **${h4['williams_buy']:,.4f}** / Short **${h4['williams_sell']:,.4f}** | Grimes Keltner Bands **${d1['keltner_lower']:,.4f} – ${d1['keltner_upper']:,.4f}**
-    """)
-
-    if not allowed:
-        if ev["light"].startswith("🟢"):
-            st.warning(f"This A+ setup belongs to another window: {ev['horizon']}. Nothing qualifies for this window right now.")
+def plain_why(name, cfg, plan):
+    tf, direction = plan["tf"], plan["direction"]
+    vol = tf["rel_vol"]
+    if tf["fresh_sweep"] and tf["last_sweep"]:
+        sw = tf["last_sweep"]
+        if sw["type"] == "BULLISH":
+            low_txt = "yesterday's low" if sw["swept_pd"] else "the recent low"
+            txt = f"Bots just swept {low_txt} (grabbing other traders' stop-losses) and buyers stepped in with {vol:.1f}x normal volume."
         else:
-            st.error(f"ENTRY LOCKED BY GATEKEEPER: {ev['reason']} (Do not force a trade here).")
+            high_txt = "yesterday's high" if sw["swept_pd"] else "the recent high"
+            txt = f"Bots just pushed above {high_txt} (grabbing other traders' stop-losses) and sellers took over with {vol:.1f}x normal volume."
     else:
-        if st.button(f"Log {h_label} — {sel_asset} {direction}", key=f"btn_{tab_mode}_{sel_asset}"):
-            df = load_trades()
-            new_row = pd.DataFrame([{
-                "Open_Time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                "Exit_Time": "", "Asset": sel_asset, "Group": cfg["group"], "Horizon": h_label,
-                "Direction": direction, "Entry_Price": round(px, 4), "Mental_Invalidation": round(mental_inv, 4),
-                "Highest_Since_Entry": round(px, 4), "Lowest_Since_Entry": round(px, 4),
-                "Target_Zone": round(target_px, 4), "Units": round(final_units, 4),
-                "Notional_Value": round(notional, 2), "Effective_Lev": round(eff_lev, 2),
-                "Risk_Dollars": round(dollar_risk, 2), "Open_Fee": round(open_fee, 2),
-                "Rollover_4H_Dollar": round(rollover_4h, 2), "Status": "OPEN", "Exit_Price": 0.0, "Net_PnL": 0.0
-            }])
-            save_trade(pd.concat([df, new_row], ignore_index=True))
-            send_ntfy_alert(ntfy_topic, f"Entered {sel_asset} {direction}", f"{h_label} | Entry ${px:,.4f} | Safety Exit ${mental_inv:,.4f}", "default")
-            st.success("Trade logged and live watcher activated!")
-            st.rerun()
+        word = "up" if direction == "LONG" else "down"
+        txt = f"The trend is clearly {word} and price has pulled back near its average price (${tf['ema20']:,.4f}), a good spot to join it, with {vol:.1f}x normal volume."
+    if cfg["group"] == "CRYPTO" and name != "BTC":
+        if (direction == "LONG" and btc_bias == "Going Up (Bullish)") or (direction == "SHORT" and btc_bias == "Going Down (Bearish)"):
+            txt += " Bitcoin's daily trend agrees."
+    if cfg["group"] == "MACRO":
+        if (direction == "LONG" and dxy_bias == "Going Down (Bearish)") or (direction == "SHORT" and dxy_bias == "Going Up (Bullish)"):
+            txt += " The US dollar is moving the right way for this too."
+    return txt
 
-with tab_sniper:
-    st.header("WINDOW 2A: A1+ 1-HOUR KILLZONE SNIPER (Hold 1–8 Hours)")
-    render_sizing_window("A1", "sel_a1")
+def plain_wait(name, ev, d):
+    """Everyday-English version of the gatekeeper's reason (the rules themselves are unchanged)."""
+    t = ev["timing"]
+    if t == "TOO EARLY — BOT HUNT":
+        return "Price is sitting right next to a spot where lots of traders' stop-losses are piled up. Bots often spike through it first, then snap back. Wait for that spike and reversal before entering."
+    if t == "TOO EARLY":
+        return "The Sunday evening market open (6–10 PM CT) is the wildest time of the week. Wait for the first spike to finish before entering."
+    if t == "WAIT FOR PULLBACK":
+        try:
+            return f"The trend is strong but price has run ahead of its average price. Wait for it to come back to about ${d['1d']['ema20']:,.4f}, then it becomes a buy/sell setup."
+        except Exception:
+            return "The trend is strong but price has run ahead. Wait for a pullback toward its average price."
+    if t == "COOLDOWN":
+        return "Cooling off after your last exit on this coin, to stop over-trading. " + ev["action"].replace("COOLDOWN", "Time left").strip()
+    if t == "LOCKED":
+        return "Today's loss limit is used up. No more trades until tomorrow."
+    if t == "WEEKEND":
+        return "Weekend markets are thin and easy to push around. Wait for Sunday evening."
+    if t == "BLOCKED":
+        return "Bitcoin's daily trend points the other way, so this coin is a bad bet right now." if "BTC" in ev["action"] else "The US dollar is moving against this one right now."
+    if t == "TOO LATE — WAIT FOR PULLBACK":
+        return "Price has already run too far from its average. Chasing it is how people get stopped out — wait for a pullback."
+    if t == "LOW VOLUME":
+        return "Not enough trading volume behind the move to trust it."
+    if t == "WAIT":
+        return "No clear setup — the market is choppy or hasn't made its move yet."
+    if t == "N/A":
+        return "Live price data isn't available for this coin right now."
+    return ev["reason"]
 
-with tab_short:
-    st.header("WINDOW 2B: SHORT-TERM 4-HOUR SWING (Hold 1–3 Days)")
-    render_sizing_window("ST", "sel_st")
+def action_text(name, direction):
+    return f"BUY (LONG) {name}" if direction == "LONG" else f"SELL SHORT {name}"
 
-with tab_long:
-    st.header("WINDOW 2C: LONG-TERM 1D MACRO TREND (Hold 4–14 Days)")
-    render_sizing_window("LT", "sel_lt")
-
-# ==========================================
-# TAB 3: 50% PARTIAL BAILOUT & FULL CLOSE
-# ==========================================
-with tab_close:
-    st.subheader("Close Position (50% Williams Partial Bailout or 100% Full Exit)")
+def log_trade(name, plan):
     df = load_trades()
-    open_df = df[df["Status"] == "OPEN"]
-    if open_df.empty:
-        st.info("No open positions currently tracked.")
-    else:
-        st.dataframe(open_df[["Open_Time", "Asset", "Horizon", "Direction", "Entry_Price", "Mental_Invalidation", "Target_Zone", "Units", "Risk_Dollars"]], width="stretch", hide_index=True)
-        idx = st.selectbox("Select Trade to Close", open_df.index)
-        close_mode = st.radio("Close Action", ["Close 50% Partial (Lock Profit & Move Exit to Breakeven)", "Close 100% Full Position"], horizontal=True)
-        default_exit = market_data.get(open_df.loc[idx, "Asset"], {}).get("1h", {}).get("price", float(open_df.loc[idx, "Entry_Price"]))
-        actual_exit = st.number_input("Actual Manual Exit Price ($)", min_value=0.0001, value=float(default_exit), format="%.4f")
+    cfg = plan["cfg"]
+    new_row = pd.DataFrame([{
+        "Open_Time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "Exit_Time": "", "Asset": name, "Group": cfg["group"], "Horizon": plan["h_label"],
+        "Direction": plan["direction"], "Entry_Price": round(plan["px"], 4), "Mental_Invalidation": round(plan["mental_inv"], 4),
+        "Highest_Since_Entry": round(plan["px"], 4), "Lowest_Since_Entry": round(plan["px"], 4),
+        "Target_Zone": round(plan["target_px"], 4), "Units": round(plan["units"], 4),
+        "Notional_Value": round(plan["notional"], 2), "Effective_Lev": round(plan["eff_lev"], 2),
+        "Risk_Dollars": round(plan["dollar_risk"], 2), "Open_Fee": round(plan["open_fee"], 2),
+        "Rollover_4H_Dollar": round(plan["rollover_4h"], 2), "Status": "OPEN", "Exit_Price": 0.0, "Net_PnL": 0.0
+    }])
+    save_trade(pd.concat([df, new_row], ignore_index=True))
+    send_ntfy_alert(ntfy_topic, f"Entered {name} {plan['direction']}", f"{plan['h_label']} | Entry ${plan['px']:,.4f} | Safety Exit ${plan['mental_inv']:,.4f}", "default")
+    st.session_state.flash = f"Logged: {action_text(name, plan['direction'])}. Live monitoring is on — watch the card at the top of the page."
+    st.rerun()
 
-        if st.button("Confirm & Record Exit"):
-            row = df.loc[idx]
+def close_trade(idx, partial, actual_exit):
+    """Same close math as before: 50% partial (rest moves to break-even) or 100% full exit."""
+    df = load_trades()
+    row = df.loc[idx]
+    opened_dt = pd.to_datetime(row["Open_Time"], utc=True)
+    hours_held = max(0.0, (now_utc - opened_dt).total_seconds() / 3600.0)
+    total_fees = float(row["Open_Fee"]) + (int(hours_held // 4) * float(row["Rollover_4H_Dollar"]))
+    exit_ts = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+
+    if partial:
+        half_units = float(row["Units"]) * 0.5
+        half_fees = total_fees * 0.5
+        gross = (actual_exit - float(row["Entry_Price"])) * half_units if row["Direction"] == "LONG" else (float(row["Entry_Price"]) - actual_exit) * half_units
+        net_pnl = gross - half_fees
+
+        closed_half = row.copy()
+        closed_half["Exit_Time"] = exit_ts
+        closed_half["Units"] = round(half_units, 4)
+        closed_half["Notional_Value"] = round(float(row["Notional_Value"]) * 0.5, 2)
+        closed_half["Risk_Dollars"] = round(float(row["Risk_Dollars"]) * 0.5, 2)
+        closed_half["Open_Fee"] = round(float(row["Open_Fee"]) * 0.5, 2)
+        closed_half["Rollover_4H_Dollar"] = round(float(row["Rollover_4H_Dollar"]) * 0.5, 2)
+        closed_half["Status"] = "CLOSED"
+        closed_half["Exit_Price"] = actual_exit
+        closed_half["Net_PnL"] = round(net_pnl, 2)
+
+        df.at[idx, "Units"] = round(half_units, 4)
+        df.at[idx, "Notional_Value"] = round(float(row["Notional_Value"]) * 0.5, 2)
+        df.at[idx, "Risk_Dollars"] = round(float(row["Risk_Dollars"]) * 0.5, 2)
+        df.at[idx, "Rollover_4H_Dollar"] = round(float(row["Rollover_4H_Dollar"]) * 0.5, 2)
+        df.at[idx, "Open_Fee"] = round(float(row["Open_Fee"]) * 0.5, 2)
+        df.at[idx, "Mental_Invalidation"] = float(row["Entry_Price"])
+
+        df = pd.concat([df, pd.DataFrame([closed_half])], ignore_index=True)
+        save_trade(df)
+        st.session_state.flash = f"Closed 50% of {row['Asset']} ({net_pnl:+,.2f} dollars after fees). Your Safety Exit on the other half moved to your entry price (${float(row['Entry_Price']):,.4f})."
+    else:
+        gross = (actual_exit - float(row["Entry_Price"])) * float(row["Units"]) if row["Direction"] == "LONG" else (float(row["Entry_Price"]) - actual_exit) * float(row["Units"])
+        net_pnl = gross - total_fees
+        df.at[idx, "Exit_Time"] = exit_ts
+        df.at[idx, "Status"] = "CLOSED"
+        df.at[idx, "Exit_Price"] = actual_exit
+        df.at[idx, "Net_PnL"] = round(net_pnl, 2)
+        save_trade(df)
+        st.session_state.flash = f"Closed 100% of {row['Asset']}. Result after ${total_fees:.2f} in fees: {net_pnl:+,.2f} dollars."
+    st.rerun()
+
+# ==========================================================================
+# 1) LIVE OPEN-POSITION WATCHER (top of page)
+# ==========================================================================
+with watcher_box:
+    if not open_trades.empty:
+        st.subheader("Your Open Trades")
+        if "sent_alerts" not in st.session_state:
+            st.session_state.sent_alerts = set()
+
+        updated_tracking = False
+        for idx, row in open_trades.iterrows():
+            asset_name = row["Asset"]
+            live = market_data.get(asset_name, {})
+            if live.get("status") != "LIVE":
+                with st.container(border=True):
+                    st.warning(f"**{asset_name}**: live price feed is down right now. Check this trade on Kraken directly.")
+                continue
+
+            curr_px = live["1h"]["price"]
+            entry_px = float(row["Entry_Price"])
+            inv_px = float(row["Mental_Invalidation"])
+            horizon_str = str(row["Horizon"])
+
+            hi_seen = max(float(row.get("Highest_Since_Entry", entry_px)), curr_px)
+            lo_seen = min(float(row.get("Lowest_Since_Entry", entry_px)), curr_px)
+            if hi_seen != float(row.get("Highest_Since_Entry", entry_px)) or lo_seen != float(row.get("Lowest_Since_Entry", entry_px)):
+                df_trades.at[idx, "Highest_Since_Entry"] = hi_seen
+                df_trades.at[idx, "Lowest_Since_Entry"] = lo_seen
+                updated_tracking = True
+
+            if "LONG-TERM" in horizon_str:
+                d1_atr = live["1d"]["atr_14"]
+                if row["Direction"] == "LONG" and curr_px > entry_px + d1_atr:
+                    inv_px = max(inv_px, hi_seen - 2.5 * d1_atr)
+                elif row["Direction"] == "SHORT" and curr_px < entry_px - d1_atr:
+                    inv_px = min(inv_px, lo_seen + 2.5 * d1_atr)
+
+            risk_dist = max(1e-9, abs(entry_px - float(row["Mental_Invalidation"])))
             opened_dt = pd.to_datetime(row["Open_Time"], utc=True)
             hours_held = max(0.0, (now_utc - opened_dt).total_seconds() / 3600.0)
-            total_fees = float(row["Open_Fee"]) + (int(hours_held // 4) * float(row["Rollover_4H_Dollar"]))
-            exit_ts = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            accrued_fees = float(row["Open_Fee"]) + (int(hours_held // 4) * float(row["Rollover_4H_Dollar"]))
 
-            if "50%" in close_mode:
-                half_units = float(row["Units"]) * 0.5
-                half_fees = total_fees * 0.5   # half of (open fee + rollover so far)
-                gross = (actual_exit - float(row["Entry_Price"])) * half_units if row["Direction"] == "LONG" else (float(row["Entry_Price"]) - actual_exit) * half_units
-                net_pnl = gross - half_fees
-
-                closed_half = row.copy()
-                closed_half["Exit_Time"] = exit_ts
-                closed_half["Units"] = round(half_units, 4)
-                closed_half["Notional_Value"] = round(float(row["Notional_Value"]) * 0.5, 2)
-                closed_half["Risk_Dollars"] = round(float(row["Risk_Dollars"]) * 0.5, 2)
-                closed_half["Open_Fee"] = round(float(row["Open_Fee"]) * 0.5, 2)
-                closed_half["Rollover_4H_Dollar"] = round(float(row["Rollover_4H_Dollar"]) * 0.5, 2)
-                closed_half["Status"] = "CLOSED"
-                closed_half["Exit_Price"] = actual_exit
-                closed_half["Net_PnL"] = round(net_pnl, 2)
-
-                df.at[idx, "Units"] = round(half_units, 4)
-                df.at[idx, "Notional_Value"] = round(float(row["Notional_Value"]) * 0.5, 2)
-                df.at[idx, "Risk_Dollars"] = round(float(row["Risk_Dollars"]) * 0.5, 2)
-                df.at[idx, "Rollover_4H_Dollar"] = round(float(row["Rollover_4H_Dollar"]) * 0.5, 2)
-                df.at[idx, "Open_Fee"] = round(float(row["Open_Fee"]) * 0.5, 2)
-                df.at[idx, "Mental_Invalidation"] = float(row["Entry_Price"])
-
-                df = pd.concat([df, pd.DataFrame([closed_half])], ignore_index=True)
-                save_trade(df)
-                st.success(f"Closed 50% of {row['Asset']} (+${net_pnl:,.2f} net) and moved safety exit to breakeven (${row['Entry_Price']})!")
-                st.rerun()
+            if row["Direction"] == "LONG":
+                pnl = (curr_px - entry_px) * float(row["Units"]) - accrued_fees
+                r_mult = (curr_px - entry_px) / risk_dist
+                invalidated = curr_px <= inv_px
+                hit_pool = curr_px >= float(row["Target_Zone"])
             else:
-                gross = (actual_exit - float(row["Entry_Price"])) * float(row["Units"]) if row["Direction"] == "LONG" else (float(row["Entry_Price"]) - actual_exit) * float(row["Units"])
-                net_pnl = gross - total_fees
-                df.at[idx, "Exit_Time"] = exit_ts
-                df.at[idx, "Status"] = "CLOSED"
-                df.at[idx, "Exit_Price"] = actual_exit
-                df.at[idx, "Net_PnL"] = round(net_pnl, 2)
-                save_trade(df)
-                st.success(f"Closed 100% of {row['Asset']} | Net P&L after ${total_fees:.2f} fees: ${net_pnl:,.2f}")
-                st.rerun()
+                pnl = (entry_px - curr_px) * float(row["Units"]) - accrued_fees
+                r_mult = (entry_px - curr_px) / risk_dist
+                invalidated = curr_px >= inv_px
+                hit_pool = curr_px <= float(row["Target_Zone"])
 
-    st.divider()
-    closed_df = df[df["Status"] == "CLOSED"]
-    if not closed_df.empty:
-        st.metric("Cumulative Net Profit / Loss", f"${closed_df['Net_PnL'].sum():,.2f}")
-        st.dataframe(closed_df, width="stretch", hide_index=True)
+            if "A1+" in horizon_str:
+                flipped = (row["Direction"] == "LONG" and live["1h"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["1h"]["bias"] == "Going Up (Bullish)")
+                time_expired = hours_held >= 8.0
+            elif "SHORT-TERM" in horizon_str:
+                flipped = (row["Direction"] == "LONG" and live["4h"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["4h"]["bias"] == "Going Up (Bullish)")
+                time_expired = False
+            else:
+                flipped = (row["Direction"] == "LONG" and live["1d"]["bias"] == "Going Down (Bearish)") or (row["Direction"] == "SHORT" and live["1d"]["bias"] == "Going Up (Bullish)")
+                time_expired = False
 
-# ==========================================
-# TAB 4: ZERO-LOOK-AHEAD STRESS-TEST BACKTESTER
-# ==========================================
-with tab_bt:
-    st.subheader("Long-Term Macro Trend Backtester (Zero Look-Ahead + Chandelier Trailing Exit)")
-    bc1, bc2, bc3, bc4 = st.columns(4)
-    with bc1:
-        bt_asset = st.selectbox("Asset to Backtest", list(ASSET_CONFIG.keys()), key="bt_asset")
-    with bc2:
-        bt_days = st.selectbox("Lookback Days", [180, 365], index=0)
-    with bc3:
-        bt_start_cap = st.number_input("Starting Capital ($)", min_value=1000.0, value=10000.0, step=1000.0)
-    with bc4:
-        stress_mode = st.checkbox("Stress Test (2x Fees + 0.10% Slippage)", value=True)
+            delta_flip = (row["Direction"] == "LONG" and live["4h"]["cum_delta_ratio"] < -1.5) or (row["Direction"] == "SHORT" and live["4h"]["cum_delta_ratio"] > 1.5)
+            orb = live["orb"]
+            orb_failed = (row["Direction"] == "LONG" and curr_px < orb["orb_low"]) or (row["Direction"] == "SHORT" and curr_px > orb["orb_high"])
+            near_inv = abs(curr_px - inv_px) <= (0.35 * live["4h"]["atr_14"])
+            already_half = abs(float(row["Mental_Invalidation"]) - entry_px) < 1e-9   # exit already moved to break-even
 
-    if st.button("Run Simulation"):
-        cfg = ASSET_CONFIG[bt_asset]
-        with st.spinner(f"Simulating {bt_asset} over {bt_days} days..."):
-            try:
-                start_dt = (datetime.now(timezone.utc) - timedelta(days=bt_days + 170)).strftime("%Y-%m-%d")
-                hist = yf.Ticker(cfg["yf_symbol"]).history(start=start_dt, interval="1d").rename(
-                    columns={"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "vol"}
-                )
-                if len(hist) < 120:
-                    st.error("Not enough historical data for this symbol.")
+            sess_note = ""
+            if in_killzone:
+                if r_mult >= 1.0:
+                    sess_note = " A busy market session is open: consider taking 50% profit or moving your exit to break-even before a sudden spike."
+                elif r_mult >= 0:
+                    sess_note = " A busy market session is open: leave your exit where it is so a quick spike doesn't shake you out."
                 else:
-                    bt_df, equity, max_dd, worst_streak = run_backtest(hist.tail(bt_days + 105), cfg, bt_start_cap, stress_mode, max_leverage_setting)
-                    if bt_df.empty:
-                        st.warning("No A+ Long-Term setups triggered during this period.")
-                    else:
-                        wins = bt_df[bt_df["Net P&L ($)"] > 0]
-                        r1, r2, r3, r4, r5 = st.columns(5)
-                        r1.metric("Final Balance", f"${equity:,.2f}", f"{((equity - bt_start_cap) / bt_start_cap) * 100:+.2f}%")
-                        r2.metric("Total Trades", f"{len(bt_df)}")
-                        r3.metric("Win Rate", f"{(len(wins) / len(bt_df)) * 100:.1f}%")
-                        r4.metric("Max Drawdown", f"{max_dd:.2f}%")
-                        r5.metric("Worst Losing Streak", f"{worst_streak}")
-                        st.line_chart(bt_df.set_index("Exit")["Balance ($)"])
-                        st.dataframe(bt_df, width="stretch", hide_index=True)
-            except Exception as e:
-                st.error(f"Simulation error: {e}")
+                    sess_note = " A busy market session is open and you're under water: close it yourself if price can't recover soon."
 
-# ==========================================
-# TAB 5: PLAIN-ENGLISH GUIDE
-# ==========================================
-with tab_guide:
-    st.header("Plain-English Guide to Your Institutional Trading Radar")
-    st.markdown("""
-    * **🟢 FLASH GREEN / 🟡 FLASH YELLOW / 🔴 FLASH RED:** Green means A+ entry ready (or take profit / 50% bailout on open trades). Yellow means bots are hunting stops nearby or a new session is starting—watch the chart closely. Red means blocked or exit immediately.
-    * **Window 2A (`A1+ 1-Hour Sniper`):** 1–8 hour killzone sweeps ($50 max risk on $10k), exits on first profitable 1H bar open or +1.5R.
-    * **Window 2B (`Short-Term 4H Swing`):** 1–3 day swings ($75 max risk on $10k), uses Williams 50% Bailout on profitable bar opens and Macro Liquidation Shield.
-    * **Window 2C (`Long-Term 1D Macro Trend`):** 4–14 day trends ($150–$200 max risk on $10k, 1.5x–3.0x max leverage), requires 20/50/100 EMA stack + ADX >= 22 + pullback to 20 EMA (or 11-day sweep), and trails profits with a 2.5x ATR Chandelier stop.
-    * **Volume Profile (`VAL | POC | VAH`) & 6-Bar Delta:** POC is the highest-volume price magnet where bots pull price back after a sweep; 6-Bar Delta shows whether buyers (+) or sellers (-) are dominating recent candles.
-    """)
+            direction_word = "BUY (long)" if row["Direction"] == "LONG" else "SELL SHORT"
+            title = f"{asset_name} — {direction_word}"
+            if invalidated or flipped or time_expired:
+                level, head = "red", "🔴 CLOSE NOW"
+                reasons = []
+                if invalidated:
+                    reasons.append("price hit your Safety Exit")
+                if flipped:
+                    reasons.append("the trend turned against you")
+                if time_expired:
+                    reasons.append("this quick trade has run longer than 8 hours")
+                body = "Why: " + " and ".join(reasons) + "."
+                push_key, push_title, push_pri = f"red_{idx}", f"CLOSE NOW: {asset_name}", "urgent"
+            elif r_mult >= 1.8 or hit_pool:
+                level, head = "green", "🟢 TAKE PROFIT NOW"
+                body = "Price reached your Profit Target (or a big move in your favor). Close it, or at least half, before bots reverse the move."
+                push_key, push_title, push_pri = f"tp_{idx}", f"TAKE PROFIT: {asset_name}", "high"
+            elif ("A1+" in horizon_str or "SHORT-TERM" in horizon_str) and hours_held >= 4.0 and pnl > 0 and not already_half:
+                level, head = "green", "🟢 TAKE 50% PROFIT"
+                body = f"You're in profit after a full bar. Close half now and move your Safety Exit on the rest to your entry price (${entry_px:,.4f})."
+                push_key, push_title, push_pri = f"bail_{idx}", f"TAKE 50% PROFIT: {asset_name}", "high"
+            elif r_mult >= 1.0:
+                level, head = "green", "🟢 SAFE — LET IT RUN"
+                body = f"You're up {r_mult:.1f}x what you risked. Move your Safety Exit to your entry price (${entry_px:,.4f}) so this can't turn into a loss." + sess_note
+                push_key = push_title = push_pri = None
+            elif near_inv or orb_failed or delta_flip or in_killzone:
+                level, head = "yellow", "🟡 WATCH CLOSELY"
+                notes = []
+                if near_inv:
+                    notes.append("price is close to your Safety Exit")
+                if orb_failed:
+                    notes.append("price fell back through the weekly/daily opening range" if row["Direction"] == "LONG" else "price rose back through the weekly/daily opening range")
+                if delta_flip:
+                    notes.append("recent candles show the other side winning")
+                body = ("Heads up: " + ", ".join(notes) + "." if notes else "Nothing is wrong yet.") + sess_note
+                push_key = push_title = push_pri = None
+            else:
+                level, head = "green", "🟢 SAFE — LET IT RUN"
+                body = "Nothing needs your attention. Price is between your Safety Exit and Profit Target." + (" Already took half — the rest is riding with a break-even exit." if already_half else "")
+                push_key = push_title = push_pri = None
+
+            with st.container(border=True):
+                banner = f"### {head}\n**{title}** — {body}"
+                (st.error if level == "red" else st.warning if level == "yellow" else st.success)(banner)
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Price now", f"${curr_px:,.4f}")
+                k2.metric("Your profit / loss", f"${pnl:,.2f}", f"{r_mult:+.1f}x your risk")
+                k3.metric("Safety Exit", f"${inv_px:,.4f}")
+                k4.metric("Profit Target", f"${float(row['Target_Zone']):,.4f}")
+
+                if push_key and push_key not in st.session_state.sent_alerts:
+                    if send_ntfy_alert(ntfy_topic, push_title, f"{head} — {title}: {body}", push_pri):
+                        st.session_state.sent_alerts.add(push_key)
+
+                bx1, bx2, bx3 = st.columns([2, 1, 1])
+                with bx1:
+                    fill_px = st.number_input(f"Price you actually got on Kraken (trade {idx})", min_value=0.0001, value=float(curr_px), format="%.4f")
+                with bx2:
+                    st.write("")
+                    do50 = st.button("Close 50%", key=f"c50_{idx}", width="stretch")
+                with bx3:
+                    st.write("")
+                    do100 = st.button("Close 100%", key=f"c100_{idx}", width="stretch")
+                st.caption("Do the trade on Kraken first, then press the button here so it gets recorded.")
+                if do50:
+                    close_trade(idx, True, float(fill_px))
+                if do100:
+                    close_trade(idx, False, float(fill_px))
+
+        if updated_tracking:
+            save_trade(df_trades)
+
+# ==========================================================================
+# 2) ACTION CARDS: only GREEN (enter now) and YELLOW (watch closely)
+# ==========================================================================
+sess_name = ("Sunday night Asia open" if is_sun_asia else "London open" if is_london_kz else "New York open" if is_ny_kz
+             else "Weekend (thin market)" if is_weekend else "Regular hours")
+greens = sorted([n for n in ASSET_CONFIG if evaluations[n]["light"].startswith("🟢")], key=lambda n: evaluations[n]["score"], reverse=True)
+yellows = sorted([n for n in ASSET_CONFIG if evaluations[n]["light"].startswith("🟡")], key=lambda n: evaluations[n]["score"], reverse=True)
+blocked = [n for n in ASSET_CONFIG if n not in greens and n not in yellows]
+open_assets = set(open_trades["Asset"]) if not open_trades.empty else set()
+
+with cards_box:
+    st.subheader("Trades to Take Right Now")
+    st.caption(f"{now_ct.strftime('%a %I:%M %p')} CT · {sess_name} · Risk left today: ${rem_risk:,.0f} of ${max_daily_loss_dollars:,.0f} · "
+               f"Bitcoin trend: {btc_bias} · US dollar trend: {dxy_bias}")
+
+    if not greens and not yellows:
+        st.info("Nothing worth trading right now. That's normal — waiting is a position. Check back after the next refresh.")
+
+    for name in greens:
+        ev, d, cfg = evaluations[name], market_data[name], ASSET_CONFIG[name]
+        plan = build_plan(name, mode_from_horizon(ev["horizon"]), d)
+        with st.container(border=True):
+            st.markdown(f"## 🟢 {action_text(name, plan['direction'])}")
+            st.write(plain_why(name, cfg, plan))
+            st.caption(f"{hold_text(plan['mode'])} · Setup strength {ev['score']}/100")
+            n1, n2, n3, n4 = st.columns(4)
+            n1.metric("Amount to trade", f"{plan['units']:,.4f} {unit_label(cfg)}")
+            n2.metric("Most you can lose", f"${plan['dollar_risk']:,.2f}")
+            n3.metric("Safety Exit Price", f"${plan['mental_inv']:,.4f}")
+            n4.metric("Profit Target Price", f"${plan['target_px']:,.4f}")
+            st.caption(f"Total position ≈ ${plan['notional']:,.0f} · {('set Kraken leverage to ' + format(plan['eff_lev'], '.2f') + 'x') if plan['eff_lev'] >= 1.0 else 'no leverage needed (your own money covers it)'} · "
+                       f"price now ${plan['px']:,.4f} · best entry area: {plan['pullback_zone']}")
+            if plan["shield_note"]:
+                st.caption("Safety note: " + plan["shield_note"])
+            if name in open_assets:
+                st.info(f"You already have an open {name} trade — manage that one at the top of the page.")
+            elif plan["dollar_risk"] <= 0 or plan["units"] <= 0:
+                st.warning("No risk budget left today, so no new trades.")
+            elif st.button("I Entered This on Kraken", key=f"log_{name}", type="primary"):
+                log_trade(name, plan)
+
+    for name in yellows:
+        ev, d, cfg = evaluations[name], market_data[name], ASSET_CONFIG[name]
+        with st.container(border=True):
+            st.markdown(f"## 🟡 WATCH {name} — not yet")
+            st.write(plain_wait(name, ev, d))
+            st.caption("Don't enter yet. This card turns green by itself when the setup is ready — press Refresh Live Feed to re-check.")
+            mode = mode_from_horizon(ev["horizon"])
+            if mode:
+                try:
+                    p = build_plan(name, mode, d)
+                    st.caption(f"If it turns green, the trade would be: {action_text(name, p['direction'])} · amount {p['units']:,.4f} {unit_label(cfg)} · "
+                               f"most you can lose ${p['dollar_risk']:,.2f} · Safety Exit ${p['mental_inv']:,.4f} · Profit Target ${p['target_px']:,.4f}")
+                except Exception:
+                    pass
+
+# ==========================================================================
+# 3) BLOCKED / WAITING COINS (collapsed)
+# ==========================================================================
+with blocked_box:
+    if blocked:
+        st.caption(f"🔴 {len(blocked)} coin{'s' if len(blocked) != 1 else ''} not tradable right now: " + ", ".join(blocked))
+        with st.expander("View Blocked / Waiting Coins"):
+            st.dataframe(pd.DataFrame([{
+                "Coin": n, "Status": evaluations[n]["action"], "Why": plain_wait(n, evaluations[n], market_data.get(n, {}))
+            } for n in blocked]), width="stretch", hide_index=True)
+
+# ==========================================================================
+# 4) EVERY COIN, ONE TAB EACH (no dropdowns): all three trade windows visible at once
+# ==========================================================================
+WINDOWS = [
+    ("A1", "a1", "Quick trade (1 to 8 hours)"),
+    ("ST", "st", "Swing trade (1 to 3 days)"),
+    ("LT", "lt", "Trend trade (4 to 14 days)"),
+]
+
+def render_backtest(name, cfg):
+    st.markdown("#### Past test: how would the 1-day trend strategy have done on this coin?")
+    harsh = st.checkbox("Harsh mode (double fees + slippage)", value=True, key=f"harsh_{name}")
+    t1, t2, _sp = st.columns([1, 1, 4])
+    with t1:
+        go180 = st.button("Test last 180 days", key=f"bt180_{name}")
+    with t2:
+        go365 = st.button("Test last 365 days", key=f"bt365_{name}")
+    days = 180 if go180 else (365 if go365 else None)
+    if not days:
+        return
+    with st.spinner(f"Testing {name} over {days} days..."):
+        try:
+            start_dt = (datetime.now(timezone.utc) - timedelta(days=days + 170)).strftime("%Y-%m-%d")
+            hist = yf.Ticker(cfg["yf_symbol"]).history(start=start_dt, interval="1d").rename(
+                columns={"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "vol"})
+            if len(hist) < 120:
+                st.error("Not enough historical data for this coin.")
+                return
+            bt_df, bt_eq, bt_dd, bt_streak = run_backtest(hist.tail(days + 105), cfg, account_equity, harsh, max_leverage_setting)
+            if bt_df.empty:
+                st.warning("No qualifying trend setups triggered in this period.")
+                return
+            wins = bt_df[bt_df["Net P&L ($)"] > 0]
+            r1, r2, r3, r4, r5 = st.columns(5)
+            r1.metric("Final Balance", f"${bt_eq:,.2f}", f"{((bt_eq - account_equity) / account_equity) * 100:+.2f}%")
+            r2.metric("Total Trades", f"{len(bt_df)}")
+            r3.metric("Win Rate", f"{(len(wins) / len(bt_df)) * 100:.1f}%")
+            r4.metric("Worst Drop", f"{bt_dd:.2f}%")
+            r5.metric("Worst Losing Streak", f"{bt_streak}")
+            st.line_chart(bt_df.set_index("Exit")["Balance ($)"])
+            st.dataframe(bt_df, width="stretch", hide_index=True)
+        except Exception as e:
+            st.error(f"Simulation error: {e}")
+
+LIGHT_DOT = {"🟢": "🟢", "🟡": "🟡", "🔴": "🔴"}
+
+with coins_box:
+    st.subheader("Every Coin — click a coin, see everything")
+    coin_names = list(ASSET_CONFIG.keys())
+    tab_labels = [f"{evaluations[n]['light'][0]} {n}" for n in coin_names]
+    for tab, name in zip(st.tabs(tab_labels), coin_names):
+        with tab:
+            cfg, ev, d = ASSET_CONFIG[name], evaluations[name], market_data.get(name, {})
+            if d.get("status") != "LIVE":
+                st.error("Live price data isn't available for this coin right now.")
+                continue
+            d1, h4, h1, orb = d["1d"], d["4h"], d["1h"], d["orb"]
+
+            headline = f"{ev['light']} — {ev['action']}"
+            (st.success if ev["light"].startswith("🟢") else st.warning if ev["light"].startswith("🟡") else st.error)(
+                f"### {headline}\n{plain_wait(name, ev, d) if not ev['light'].startswith('🟢') else 'A setup is ready — see the highlighted window below.'}")
+            st.caption(cfg["plain_english"])
+
+            # ---- the three trade windows, all visible, stacked ----
+            for mode, flag, title in WINDOWS:
+                plan = build_plan(name, mode, d)
+                ok = bool(ev[flag])
+                with st.container(border=True):
+                    st.markdown(f"#### {'🟢 ENTER NOW — ' + action_text(name, plan['direction']) if ok else '⚪ ' + title + ' — no setup right now'}")
+                    if ok:
+                        st.write(plain_why(name, cfg, plan))
+                    st.caption(f"{title}. " + ("" if ok else "Numbers below are only what the trade WOULD look like, not a go-ahead."))
+                    n1, n2, n3, n4, n5 = st.columns(5)
+                    n1.metric("Direction", "BUY (long)" if plan["direction"] == "LONG" else "SELL SHORT")
+                    n2.metric("Amount to trade", f"{plan['units']:,.4f} {unit_label(cfg)}")
+                    n3.metric("Most you can lose", f"${plan['dollar_risk']:,.2f}")
+                    n4.metric("Safety Exit Price", f"${plan['mental_inv']:,.4f}")
+                    n5.metric("Profit Target Price", f"${plan['target_px']:,.4f}")
+                    st.caption(f"Total position ≈ ${plan['notional']:,.0f} · "
+                               f"{('set Kraken leverage to ' + format(plan['eff_lev'], '.2f') + 'x') if plan['eff_lev'] >= 1.0 else 'no leverage needed'} · "
+                               f"price now ${plan['px']:,.4f} · best entry area: {plan['pullback_zone']}")
+                    if plan["shield_note"]:
+                        st.caption("Safety note: " + plan["shield_note"])
+                    if ok:
+                        if name in open_assets:
+                            st.info(f"You already have an open {name} trade — manage it at the top of the page.")
+                        elif plan["dollar_risk"] <= 0 or plan["units"] <= 0:
+                            st.warning("No risk budget left today, so no new trades.")
+                        elif st.button("I Entered This on Kraken", key=f"logtab_{name}_{mode}", type="primary"):
+                            log_trade(name, plan)
+
+            # ---- all the price levels, visible, plain names ----
+            st.markdown("#### Price levels & market read")
+            L, R = st.columns(2)
+            vp = h4["vp"]
+            with L:
+                st.markdown(
+                    f"* **Yesterday's high / low:** ${d['pdh']:,.4f} / ${d['pdl']:,.4f}\n"
+                    f"* **Stop-loss pile above (bots may spike here first):** ${h4['bsl_pool']:,.4f} (+{h4['pct_to_bsl']:.2f}%), spike zone ${h4['bsl_sweep_zone']:,.4f}\n"
+                    f"* **Stop-loss pile below:** ${h4['ssl_pool']:,.4f} (-{h4['pct_to_ssl']:.2f}%), spike zone ${h4['ssl_sweep_zone']:,.4f}\n"
+                    f"* **This week's range:** ${h4['wk_low']:,.4f} – ${h4['wk_high']:,.4f}\n"
+                    f"* **Nearest round number:** ${h4['nearest_round']:,.2f}\n"
+                    f"* **Next price magnet:** {h4['magnet_desc']}")
+            with R:
+                st.markdown(
+                    f"* **Price where the most trading happened:** ${vp['poc']:,.4f}\n"
+                    f"* **Where 70% of trading happened:** ${vp['val']:,.4f} – ${vp['vah']:,.4f}\n"
+                    f"* **Buyers vs sellers (last 6 candles):** {h4['cum_delta_ratio']:+.2f}x ({'buyers winning' if h4['cum_delta_ratio'] > 0 else 'sellers winning'})\n"
+                    f"* **Opening range:** {orb['orb_state']} (high ${orb['orb_high']:,.4f}, low ${orb['orb_low']:,.4f})\n"
+                    f"* **Breakout triggers (4-hour):** buy above ${h4['williams_buy']:,.4f} · sell below ${h4['williams_sell']:,.4f}\n"
+                    f"* **Normal daily price channel:** ${d1['keltner_lower']:,.4f} – ${d1['keltner_upper']:,.4f}")
+            st.markdown(
+                f"**Trend now:** 1-day: {d1['bias']} · 4-hour: {h4['bias']} · 1-hour: {h1['bias']}  |  "
+                f"**Last bot stop-hunt (4-hour chart):** {h4['last_sweep']['time_str'] if h4['last_sweep'] else 'none in the last 30 candles'}")
+
+            st.divider()
+            render_backtest(name, cfg)
